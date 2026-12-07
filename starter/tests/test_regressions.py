@@ -45,6 +45,14 @@ def test_cleaning_keeps_multi_product_orders_and_refunds():
     assert report.kept_refund_rows == 1
 
 
+def test_zero_amount_is_kept_without_counting_as_a_sale_or_refund():
+    rows = [_sale("Z1", "2026-06-02", "P01", 1, "0.00")]
+    kept, report = clean_rows(rows, {"S01"}, {"P01"})
+
+    assert len(kept) == report.kept_rows == 1
+    assert (report.kept_sales_rows, report.kept_refund_rows) == (0, 0)
+
+
 def test_summary_uses_distinct_orders_and_subtracts_refunds(tmp_path):
     db = tmp_path / "sales.db"
     with sqlite3.connect(db) as conn:
@@ -65,8 +73,10 @@ def test_summary_uses_distinct_orders_and_subtracts_refunds(tmp_path):
 
     result = tools.query_metrics("2026-06-01", "2026-06-02")
     days = tools.daily_metrics("2026-06-01", "2026-06-03")["days"]
+    valid_rows = tools.valid_sales_rows()
     tools.close()
 
+    assert valid_rows == 3
     assert (result["net_revenue"], result["refund_amount"]) == (12.0, 3.0)
     assert (result["orders"], result["aov"], result["qty"]) == (1, 12.0, 2)
     assert days == [
@@ -86,6 +96,16 @@ def test_loads_markdown_txt_and_html_documents(tmp_path):
     assert {doc.doc_id for doc in documents} == {"KB-901", "KB-902", "KB-903"}
     assert "旧系统导出的内容乙" in next(doc.text for doc in documents if doc.doc_id == "KB-902")
     assert "页面内容丙" in next(doc.text for doc in documents if doc.doc_id == "KB-903")
+
+
+def test_index_uses_only_filename_document_ids(tmp_path):
+    _write_doc(tmp_path, "KB-901_policy.md", "---\ndoc_id: KB-991\n---\n# 配送规则\n正文")
+    _write_doc(tmp_path, "README.md", "---\ndoc_id: KB-992\n---\n# 目录说明")
+
+    index = build_index(tmp_path)
+
+    assert set(index.docs_meta) == {"KB-901"}
+    assert {chunk.doc_id for chunk in index.chunks} == {"KB-901"}
 
 
 def test_index_keeps_earlier_and_later_document_chunks(tmp_path):
@@ -168,7 +188,12 @@ def test_retrieve_fills_top_k_even_if_old_documents_are_filtered(tmp_path):
     service.index = build_index(tmp_path)
     service.retriever = Retriever(service.index, date(2026, 9, 1))
 
-    assert len(service.retrieve("规则", top_k=2)["results"]) == 2
+    results = service.retrieve("规则", top_k=2)["results"]
+
+    assert [hit["doc_id"] for hit in results] == ["KB-902", "KB-901"]
+    assert [hit["padded"] for hit in results] == [False, True]
+    assert results[0].get("filter_reason") is None
+    assert "KB-902" in results[1]["filter_reason"]
 
 
 def test_api_fixture_does_not_replace_other_retrievers(client, tmp_path):
