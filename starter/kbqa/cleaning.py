@@ -16,9 +16,6 @@ _ISO = re.compile(r"^(\d{4})-(\d{1,2})-(\d{1,2})$")
 _SLASH = re.compile(r"^(\d{4})/(\d{1,2})/(\d{1,2})$")
 _DAY_FIRST = re.compile(r"^(\d{1,2})-(\d{1,2})-(\d{4})$")
 
-#: KB-001 §2.3：去掉 `¥` 前缀与首尾空白后按数字解析。
-_CURRENCY = str.maketrans("", "", "¥￥ \t　")
-
 REMOVAL_REASONS = (
     "1_unparseable_date",
     "2_empty_amount",
@@ -57,7 +54,9 @@ def parse_amount(value: Optional[str]) -> tuple[Optional[int], str]:
 
     KB-001 §2.3 与 §3.2：`¥38.00` 与 `38.00` 是同一个金额；空金额直接剔除，**不回填**。
     """
-    text = (value or "").translate(_CURRENCY)
+    text = (value or "").strip()
+    if text.startswith(("¥", "￥")):
+        text = text[1:].strip()
     if not text:
         return None, "empty"
     try:
@@ -73,9 +72,11 @@ def parse_qty(value: Optional[str]) -> Optional[int]:
     if not text:
         return None
     try:
-        return int(Decimal(text))
-    except (InvalidOperation, ValueError):
+        number = Decimal(text)
+        qty = int(number)
+    except (InvalidOperation, ValueError, OverflowError):
         return None
+    return qty if number == qty else None
 
 
 @dataclass
