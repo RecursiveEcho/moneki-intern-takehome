@@ -219,6 +219,9 @@ def _title_from_body(text: str, fallback: str) -> str:
 
 def load_document(path: Path) -> Optional[Document]:
     """读一个文件。不是知识库文档（没有 KB 编号）时返回 None。"""
+    match = _DOC_ID.match(path.name)
+    if match is None:
+        return None
     warnings: list[str] = []
     raw = path.read_bytes()
     text = decode_bytes(raw, path, warnings)
@@ -236,18 +239,13 @@ def load_document(path: Path) -> Optional[Document]:
         text = parser.text()
         meta = {"title": html_title.split("-")[0].strip() or html_title}
 
-    match = _DOC_ID.match(path.name)
-    doc_id = str(meta.get("doc_id") or (match.group(1) if match else "")).strip()
-    if not doc_id:
-        return None
-
     declared = meta.get("stores")
     stores = declared or _sorted_unique(_STORE_CODE.findall(text))
     doc_type = str(meta.get("type") or "").strip()
     if not doc_type:
         doc_type = _guess_type(path.name, text)
     return Document(
-        doc_id=doc_id,
+        doc_id=match.group(1),
         title=str(meta.get("title") or _title_from_body(text, path.stem)).strip(),
         text=text.strip("\n"),
         path=path,
