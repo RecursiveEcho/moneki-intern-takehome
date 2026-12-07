@@ -18,6 +18,8 @@ _FULL_DATE = re.compile(r"(20\d{2})[-/年]\s*(\d{1,2})[-/月]\s*(\d{1,2})\s*[日
 _DAY = re.compile(r"(%s)\s*[日号]" % _NUM)
 _WEEK = re.compile(r"第\s*(%s)\s*周" % _NUM)
 _RANGE = r"(?:到|至|~|～|-|—|–)"
+_MONTH_DAY = re.compile(rf"({_NUM})月({_NUM})[日号]")
+_ANOTHER_DAY = re.compile(rf"(?:{_RANGE}|、|和|与|及|或)(?:{_NUM})[日号]")
 
 #: 成段的说法。先匹配这些，匹配到的片段从文本里抠掉，避免被当成两个孤立日期。
 _DATE_RANGE = re.compile(
@@ -143,15 +145,21 @@ def parse_time(text: str, today: date) -> TimeSpec:
 
 def single_query_day(text: str, today: date) -> Optional[date]:
     """检索只在问句指向一个具体日期时，按该日筛选政策版本。"""
-    cleaned = text.replace(" ", "")
-    # 跨日区间有时只在起点写完整年月日。
-    if _DATE_RANGE.search(cleaned):
+    cleaned = _FULL_DATE.sub(r"\1年\2月\3日", text.replace(" ", ""))
+    dates = list(_MONTH_DAY.finditer(cleaned))
+    if len(dates) != 1 or _ANOTHER_DAY.match(cleaned, dates[0].end()):
         return None
-    windows = parse_time(cleaned, today).windows
-    if len(windows) != 1:
+    month, day = (cn_number(part) for part in dates[0].groups())
+    if month is None or day is None:
         return None
-    start, end = windows[0]
-    return date.fromisoformat(start) if start == end else None
+    year_match = _YEAR.search(cleaned)
+    year = today.year - 1 if "去年" in cleaned else today.year
+    if year_match:
+        year = int(year_match.group(1))
+    try:
+        return date(year, month, day)
+    except ValueError:
+        return None
 
 
 def _has_relative_now(text: str) -> bool:
