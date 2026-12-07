@@ -18,6 +18,7 @@ from .llm import LLMClient, LLMError
 from .planner import Planner
 from .retriever import Retriever
 from .sessions import SessionStore
+from .timeparse import single_query_day
 from .toolspec import TOOL_NAMES, TOOLS
 from .tools import DataTools
 from .trace import Trace, TraceStore
@@ -89,7 +90,11 @@ class Service:
         `top_k` 大于索引里的片段总数时按总数封顶——这正是契约允许少给的那种情况。
         """
         wanted = max(1, min(int(top_k or 5), len(self.index.chunks) or 1))
-        result = self.retriever.search(query or "", top_k=wanted)
+        query = query or ""
+        as_of = single_query_day(query, self.settings.today)
+        result = self.retriever.search(
+            query, top_k=wanted, as_of=as_of, historical=False if as_of is not None else None
+        )
         return {"results": [hit.as_result() for hit in result.hits]}
 
     # -- 工具执行（live 模式下由模型驱动） ---------------------------------------

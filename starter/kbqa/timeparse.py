@@ -141,6 +141,19 @@ def parse_time(text: str, today: date) -> TimeSpec:
     return spec
 
 
+def single_query_day(text: str, today: date) -> Optional[date]:
+    """检索只在问句指向一个具体日期时，按该日筛选政策版本。"""
+    cleaned = text.replace(" ", "")
+    # 跨日区间有时只在起点写完整年月日。
+    if _DATE_RANGE.search(cleaned):
+        return None
+    windows = parse_time(cleaned, today).windows
+    if len(windows) != 1:
+        return None
+    start, end = windows[0]
+    return date.fromisoformat(start) if start == end else None
+
+
 def _has_relative_now(text: str) -> bool:
     return any(word in text for word in ("现在", "目前", "当前", "今天", "最近", "今年"))
 
