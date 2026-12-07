@@ -1,7 +1,6 @@
 """测试夹具。
 
-检索这块在测试里整个换成固定返回，这样测试就不用跟着知识库一起改，
-跑起来也快。要看真实检索效果直接起服务问两句就行。
+冒烟接口的服务检索使用固定返回；其他测试创建的检索器仍使用真实实现。
 """
 
 from __future__ import annotations
@@ -9,6 +8,7 @@ from __future__ import annotations
 import os
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -29,7 +29,7 @@ def client(tmp_path_factory):
     from kbqa import retriever as retriever_module
     from kbqa import server
 
-    def fake_search(self, query, top_k=5, **kwargs):
+    def fake_search(query, top_k=5, **kwargs):
         hit = retriever_module.Hit(
             doc_id="KB-013",
             chunk_id="KB-013#1",
@@ -47,5 +47,5 @@ def client(tmp_path_factory):
             coverage=1.0,
         )
 
-    retriever_module.Retriever.search = fake_search
-    return TestClient(server.app)
+    with patch.object(server.service().retriever, "search", side_effect=fake_search):
+        yield TestClient(server.app)

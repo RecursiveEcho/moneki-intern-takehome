@@ -310,6 +310,12 @@ class Retriever:
                     break
                 taken.add(position)
                 hits.append(self._hit(position, score, filtered, padded=True))
+            # 过滤后仍不足时，旧版本等片段只用于补足接口数量，不用于问答。
+            for position in range(len(self.index.chunks)):
+                if len(hits) >= top_k:
+                    break
+                if position not in allowed:
+                    hits.append(self._hit(position, 0.0, filtered, padded=True))
             # 契约 §4 还要求“按相关性从高到低”：补齐之后整体再排一次。
             # 每篇文档只占一格是挑片段的规则，不是排序的规则。
             hits.sort(key=lambda hit: -hit.score)
