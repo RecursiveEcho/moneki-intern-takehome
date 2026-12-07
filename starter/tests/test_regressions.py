@@ -12,6 +12,7 @@ from kbqa.index import build_index, load_index
 from kbqa.loader import load_knowledge_base
 from kbqa.retriever import Retriever
 from kbqa.service import Service
+from kbqa.timeparse import single_query_day
 from kbqa.tools import DataTools
 
 
@@ -240,6 +241,16 @@ def test_retrieve_uses_policy_effective_on_the_requested_date(policy_service, qu
 
     assert first["doc_id"] == expected
     assert not first["padded"]
+
+
+@pytest.mark.parametrize(("query", "expected"), [
+    ("2026年5月15日和6月15日的政策有什么变化？", None),
+    ("2026年5月15日和16日的政策有什么变化？", None),
+    ("2026年2月30日执行哪份政策？", None),
+    ("五月十五日购买后七日内可以退吗？", date(2026, 5, 15)),
+])
+def test_policy_date_requires_one_valid_calendar_day(query, expected):
+    assert single_query_day(query, date(2026, 9, 1)) == expected
 
 
 def test_api_fixture_does_not_replace_other_retrievers(client, tmp_path):
