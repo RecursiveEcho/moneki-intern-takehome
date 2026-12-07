@@ -45,6 +45,7 @@ class Hit:
     dropped_instructions: list[str] = field(default_factory=list)
     padded: bool = False
     """凑数补上的：契约 §4 要求恰好返回 top_k 条，但问答链路不会用它作答。"""
+    filter_reason: Optional[str] = None
 
     def as_result(self) -> dict:
         return {
@@ -52,6 +53,8 @@ class Hit:
             "chunk_id": self.chunk_id,
             "score": round(self.score, 4),
             "text": self.text,
+            "padded": self.padded,
+            "filter_reason": self.filter_reason,
         }
 
 
@@ -243,11 +246,11 @@ class Retriever:
             historical = wants_historical(query)
         allowed: set[int] = set()
         filtered: list[dict] = []
-        excluded: set[str] = set()
+        excluded: dict[str, str] = {}
         for doc_id in self.index.docs_meta:
             reason = self._eligible(doc_id, as_of, store_id, historical)
             if reason:
-                excluded.add(doc_id)
+                excluded[doc_id] = reason
                 filtered.append({"doc_id": doc_id, "reason": reason})
         for position, chunk in enumerate(self.index.chunks):
             if chunk.doc_id not in excluded:
@@ -315,7 +318,9 @@ class Retriever:
                 if len(hits) >= top_k:
                     break
                 if position not in allowed:
-                    hits.append(self._hit(position, 0.0, filtered, padded=True))
+                    hit = self._hit(position, 0.0, filtered, padded=True)
+                    hit.filter_reason = excluded[hit.doc_id]
+                    hits.append(hit)
             # 契约 §4 还要求“按相关性从高到低”：补齐之后整体再排一次。
             # 每篇文档只占一格是挑片段的规则，不是排序的规则。
             hits.sort(key=lambda hit: -hit.score)
