@@ -109,6 +109,16 @@ def test_search_matches_chinese_query_without_spaces(tmp_path):
     assert not result.hits[0].padded
 
 
+def test_specific_chinese_phrase_outranks_generic_refund(tmp_path):
+    _write_doc(tmp_path, "KB-901_rule.md", "# 点心售后\n蓝莓甜点订单收到后两天内受理。")
+    _write_doc(tmp_path, "KB-902_other.md", "# 余额退回\n未消费余额可以申请退回。申请退款需在规定时间内提出。")
+    index = build_index(tmp_path)
+
+    result = Retriever(index, date(2026, 9, 1)).search("蓝莓甜点订单多久内可以申请退款", top_k=2)
+
+    assert result.hits[0].doc_id == "KB-901"
+
+
 def test_index_cache_detects_changed_added_and_removed_documents(tmp_path):
     kb = tmp_path / "kb"
     kb.mkdir()
