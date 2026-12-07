@@ -5,6 +5,8 @@ from pathlib import Path
 from types import SimpleNamespace
 import sqlite3
 
+import pytest
+
 from kbqa.cleaning import clean_rows
 from kbqa.index import build_index, load_index
 from kbqa.loader import load_knowledge_base
@@ -51,6 +53,32 @@ def test_zero_amount_is_kept_without_counting_as_a_sale_or_refund():
 
     assert len(kept) == report.kept_rows == 1
     assert (report.kept_sales_rows, report.kept_refund_rows) == (0, 0)
+
+
+def test_cleaning_rejects_fractional_quantity():
+    rows = [
+        _sale("whole", "2026-06-01", "P01", "2.0", "18.00"),
+        _sale("fractional", "2026-06-01", "P01", "1.5", "28.00"),
+    ]
+
+    kept, report = clean_rows(rows, {"S01"}, {"P01"})
+
+    assert [(row[0], row[4]) for row in kept] == [("whole", 2)]
+    assert report.removed["3_qty_le_zero"] == 1
+
+
+def test_cleaning_strips_only_the_currency_prefix_and_outer_whitespace():
+    rows = [
+        _sale("sale", "2026-06-01", "P01", 1, "  ¥ 18.00  "),
+        _sale("refund", "2026-06-01", "P01", 1, "￥-4.00"),
+        _sale("inner-space", "2026-06-01", "P01", 1, "1 5.00"),
+        _sale("inner-symbol", "2026-06-01", "P01", 1, "1¥5.00"),
+    ]
+
+    kept, report = clean_rows(rows, {"S01"}, {"P01"})
+
+    assert [(row[0], row[5]) for row in kept] == [("sale", 1800), ("refund", -400)]
+    assert report.note_unparseable_amount == 2
 
 
 def test_summary_uses_distinct_orders_and_subtracts_refunds(tmp_path):
@@ -173,7 +201,8 @@ def test_health_counts_documents_in_index_not_files_on_disk(tmp_path):
     assert service.health()["kb_docs"] == 1
 
 
-def test_retrieve_fills_top_k_even_if_old_documents_are_filtered(tmp_path):
+@pytest.fixture
+def policy_service(tmp_path):
     _write_doc(
         tmp_path,
         "KB-901_old.md",
@@ -185,15 +214,32 @@ def test_retrieve_fills_top_k_even_if_old_documents_are_filtered(tmp_path):
         "---\ndoc_id: KB-902\neffective_from: 2026-01-01\n---\n# 新规则\n新规则正文",
     )
     service = Service.__new__(Service)
+    service.settings = SimpleNamespace(today=date(2026, 9, 1))
     service.index = build_index(tmp_path)
-    service.retriever = Retriever(service.index, date(2026, 9, 1))
+    service.retriever = Retriever(service.index, service.settings.today)
+    return service
 
-    results = service.retrieve("规则", top_k=2)["results"]
+
+def test_retrieve_fills_top_k_even_if_old_documents_are_filtered(policy_service):
+    results = policy_service.retrieve("规则", top_k=2)["results"]
 
     assert [hit["doc_id"] for hit in results] == ["KB-902", "KB-901"]
     assert [hit["padded"] for hit in results] == [False, True]
     assert results[0].get("filter_reason") is None
     assert "KB-902" in results[1]["filter_reason"]
+
+
+@pytest.mark.parametrize(("query", "expected"), [
+    ("2025年12月31日执行哪份规则？", "KB-901"),
+    ("2026-01-01 当时的规定是什么？", "KB-902"),
+    ("旧版规则是什么？", "KB-901"),
+    ("现行规则是什么？", "KB-902"),
+])
+def test_retrieve_uses_policy_effective_on_the_requested_date(policy_service, query, expected):
+    first = policy_service.retrieve(query, top_k=1)["results"][0]
+
+    assert first["doc_id"] == expected
+    assert not first["padded"]
 
 
 def test_api_fixture_does_not_replace_other_retrievers(client, tmp_path):
