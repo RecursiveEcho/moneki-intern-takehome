@@ -140,10 +140,10 @@ def clean_rows(
         order_id = (row["order_id"] or "").strip()
         payment = (row["payment"] or "").strip()
         key = (order_id, day.isoformat(), store_id, product_id, qty, cents, payment)
-        if order_id in seen:
+        if key in seen:
             report.removed["6_duplicate_row"] += 1
             continue
-        seen.add(order_id)
+        seen.add(key)
         kept.append(key + (1 if cents < 0 else 0,))
     report.kept_rows = len(kept)
     report.kept_refund_rows = sum(1 for row in kept if row[-1])
