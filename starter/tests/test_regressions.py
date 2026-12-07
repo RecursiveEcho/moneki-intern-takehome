@@ -1,0 +1,170 @@
+"""对接手时发现的清洗、指标和检索问题做回归检查。"""
+
+from datetime import date
+from pathlib import Path
+from types import SimpleNamespace
+import sqlite3
+
+from kbqa.cleaning import clean_rows
+from kbqa.index import build_index, load_index
+from kbqa.loader import load_knowledge_base
+from kbqa.retriever import Retriever
+from kbqa.service import Service
+from kbqa.tools import DataTools
+
+
+def _sale(order, day, product, qty, amount):
+    return {
+        "order_id": order,
+        "date": day,
+        "store_id": "S01",
+        "product_id": product,
+        "qty": str(qty),
+        "amount": str(amount),
+        "payment": "cash",
+    }
+
+
+def _write_doc(kb: Path, name: str, text: str) -> None:
+    (kb / name).write_text(text, encoding="utf-8")
+
+
+def test_cleaning_keeps_multi_product_orders_and_refunds():
+    first = _sale("A1", "2026-06-01", "P01", 1, "10.00")
+    rows = [
+        first,
+        dict(first),
+        _sale("A1", "2026-06-01", "P02", 2, "5.00"),
+        _sale("A1", "2026-06-02", "P01", 1, "-3.00"),
+    ]
+
+    kept, report = clean_rows(rows, {"S01"}, {"P01", "P02"})
+
+    assert len(kept) == 3
+    assert report.removed["6_duplicate_row"] == 1
+    assert report.kept_refund_rows == 1
+
+
+def test_summary_uses_distinct_orders_and_subtracts_refunds(tmp_path):
+    db = tmp_path / "sales.db"
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            "CREATE TABLE sales_clean (order_id TEXT, date TEXT, store_id TEXT, "
+            "product_id TEXT, qty INTEGER, amount_cents INTEGER, payment TEXT, is_refund INTEGER)"
+        )
+        conn.executemany(
+            "INSERT INTO sales_clean VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                ("A1", "2026-06-01", "S01", "P01", 1, 1000, "cash", 0),
+                ("A1", "2026-06-01", "S01", "P02", 2, 500, "cash", 0),
+                ("A1", "2026-06-02", "S01", "P01", 1, -300, "cash", 1),
+                ("Z1", "2026-06-02", "S01", "P01", 1, 0, "cash", 0),
+            ],
+        )
+    tools = DataTools(db)
+
+    result = tools.query_metrics("2026-06-01", "2026-06-02")
+    days = tools.daily_metrics("2026-06-01", "2026-06-03")["days"]
+    tools.close()
+
+    assert (result["net_revenue"], result["refund_amount"]) == (12.0, 3.0)
+    assert (result["orders"], result["aov"], result["qty"]) == (1, 12.0, 2)
+    assert days == [
+        {"date": "2026-06-01", "net_revenue": 15.0, "orders": 1, "aov": 15.0},
+        {"date": "2026-06-02", "net_revenue": -3.0, "orders": 0, "aov": None},
+        {"date": "2026-06-03", "net_revenue": 0.0, "orders": 0, "aov": None},
+    ]
+
+
+def test_loads_markdown_txt_and_html_documents(tmp_path):
+    _write_doc(tmp_path, "KB-901_note.md", "# 手册\n内容甲")
+    (tmp_path / "KB-902_note.txt").write_bytes("旧系统导出的内容乙".encode("gbk"))
+    _write_doc(tmp_path, "KB-903_note.html", "<html><body><p>页面内容丙</p></body></html>")
+
+    documents, _ = load_knowledge_base(tmp_path)
+
+    assert {doc.doc_id for doc in documents} == {"KB-901", "KB-902", "KB-903"}
+    assert "旧系统导出的内容乙" in next(doc.text for doc in documents if doc.doc_id == "KB-902")
+    assert "页面内容丙" in next(doc.text for doc in documents if doc.doc_id == "KB-903")
+
+
+def test_index_keeps_earlier_and_later_document_chunks(tmp_path):
+    _write_doc(tmp_path, "KB-901_note.md", "# 第一节\n前面的内容\n\n## 第二节\n后面的内容")
+
+    index = build_index(tmp_path)
+    chunks = [chunk.text for chunk in index.chunks if chunk.doc_id == "KB-901"]
+
+    assert any("前面的内容" in chunk for chunk in chunks)
+    assert any("后面的内容" in chunk for chunk in chunks)
+
+
+def test_search_matches_chinese_query_without_spaces(tmp_path):
+    _write_doc(tmp_path, "KB-901_note.md", "# 售后\n饮品订单出现问题后可在两天内申请售后。")
+    index = build_index(tmp_path)
+
+    result = Retriever(index, date(2026, 9, 1)).search("饮品订单售后怎么申请", top_k=1)
+
+    assert result.hits[0].doc_id == "KB-901"
+    assert result.hits[0].score > 0
+    assert not result.hits[0].padded
+
+
+def test_index_cache_detects_changed_added_and_removed_documents(tmp_path):
+    kb = tmp_path / "kb"
+    kb.mkdir()
+    first = kb / "KB-901_note.md"
+    first.write_text("# 条款\n修改前", encoding="utf-8")
+    cache = tmp_path / "cache.json"
+    original = load_index(kb, cache)
+
+    first.write_text("# 条款\n修改后", encoding="utf-8")
+    _write_doc(kb, "KB-902_note.md", "# 新条款\n新增内容")
+    updated = load_index(kb, cache)
+
+    assert updated.key != original.key
+    assert "修改后" in updated.texts["KB-901"]
+    assert "KB-902" in updated.docs_meta
+
+    first.unlink()
+    removed = load_index(kb, cache)
+    assert "KB-901" not in removed.docs_meta
+
+
+def test_health_counts_documents_in_index_not_files_on_disk(tmp_path):
+    _write_doc(tmp_path, "KB-901_note.md", "# 手册\n正文")
+    _write_doc(tmp_path, "README.md", "这是目录说明")
+    index = build_index(tmp_path)
+    service = Service.__new__(Service)
+    service.index = index
+    service.settings = SimpleNamespace(kb_dir=tmp_path, llm_mode="mock", today=date(2026, 9, 1))
+    service.tools = SimpleNamespace(cleaning_report=lambda: {}, valid_sales_rows=lambda: 0)
+    service.data_period = {"start": None, "end": None}
+
+    assert service.health()["kb_docs"] == 1
+
+
+def test_retrieve_fills_top_k_even_if_old_documents_are_filtered(tmp_path):
+    _write_doc(
+        tmp_path,
+        "KB-901_old.md",
+        "---\ndoc_id: KB-901\neffective_from: 2025-01-01\nsuperseded_by: KB-902\n---\n# 旧规则\n旧规则正文",
+    )
+    _write_doc(
+        tmp_path,
+        "KB-902_new.md",
+        "---\ndoc_id: KB-902\neffective_from: 2026-01-01\n---\n# 新规则\n新规则正文",
+    )
+    service = Service.__new__(Service)
+    service.index = build_index(tmp_path)
+    service.retriever = Retriever(service.index, date(2026, 9, 1))
+
+    assert len(service.retrieve("规则", top_k=2)["results"]) == 2
+
+
+def test_api_fixture_does_not_replace_other_retrievers(client, tmp_path):
+    _write_doc(tmp_path, "KB-901_note.md", "# Demo\nalpha beta")
+    index = build_index(tmp_path)
+
+    result = Retriever(index, date(2026, 9, 1)).search("alpha", top_k=1)
+
+    assert result.hits[0].doc_id == "KB-901"
