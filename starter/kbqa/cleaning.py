@@ -144,10 +144,11 @@ def clean_rows(
             report.removed["6_duplicate_row"] += 1
             continue
         seen.add(key)
-        kept.append(key + (1 if cents < 0 else 0,))
+        is_refund = int(cents < 0)
+        kept.append(key + (is_refund,))
+        report.kept_refund_rows += is_refund
+        report.kept_sales_rows += int(cents > 0)
     report.kept_rows = len(kept)
-    report.kept_refund_rows = sum(1 for row in kept if row[-1])
-    report.kept_sales_rows = report.kept_rows - report.kept_refund_rows
     return kept, report
 
 
