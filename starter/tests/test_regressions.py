@@ -9,7 +9,7 @@ import pytest
 
 from kbqa.cleaning import clean_rows
 from kbqa.index import build_index, load_index
-from kbqa.loader import load_knowledge_base
+from kbqa.loader import load_document, load_knowledge_base
 from kbqa.retriever import Retriever
 from kbqa.service import Service
 from kbqa.timeparse import single_query_day
@@ -351,3 +351,100 @@ def test_metrics_rejects_compact_iso_date_without_hyphens(client):
 
     assert summary.status_code == 400
     assert daily.status_code == 400
+
+
+def test_loader_handles_utf8_bom_htm_yaml_stores_and_oa_titles(tmp_path):
+    (tmp_path / "KB-901_bom.md").write_bytes(
+        (
+            "\ufeff---\n"
+            "title: BOM 规则\n"
+            "status: 已废止\n"
+            "superseded_by: KB-902\n"
+            "effective_from: 2026-01-01\n"
+            "stores: S01\n"
+            "---\n"
+            "# 正文\n规则"
+        ).encode("utf-8")
+    )
+    _write_doc(
+        tmp_path,
+        "KB-902_multiline.md",
+        "---\ntitle: 多行门店\nstores:\n  - S01\n  - S02\n---\n# 正文\n多行列表",
+    )
+    _write_doc(
+        tmp_path,
+        "KB-903_faq.htm",
+        "<html><body><h1>常见问题</h1><p>" + ("前置说明。" * 80) + "</p>"
+        "<h2>怎么退卡？</h2><p>请携带小票到门店前台办理退卡。</p></body></html>",
+    )
+    _write_doc(
+        tmp_path,
+        "KB-904_oa.txt",
+        "====================================\n"
+        "合味餐饮管理（上海）有限公司 OA 公文系统 导出文件\n"
+        "导出时间：2026-08-12\n\n"
+        "标题：关于门店延长营业的通知\n\n"
+        "正文内容。\n",
+    )
+
+    bom_doc = load_document(tmp_path / "KB-901_bom.md")
+    ml_doc = load_document(tmp_path / "KB-902_multiline.md")
+    oa_doc = load_document(tmp_path / "KB-904_oa.txt")
+    index = build_index(tmp_path)
+    htm_chunks = [c.source_text for c in index.chunks_of("KB-903")]
+
+    assert bom_doc is not None
+    assert (bom_doc.title, bom_doc.status, bom_doc.superseded_by) == ("BOM 规则", "已废止", "KB-902")
+    assert bom_doc.effective_from == date(2026, 1, 1)
+    assert bom_doc.stores == ["S01"]
+    assert bom_doc.stores_explicit is True
+
+    assert ml_doc is not None
+    assert ml_doc.stores == ["S01", "S02"]
+    assert ml_doc.stores_explicit is True
+
+    assert oa_doc is not None
+    assert oa_doc.title == "关于门店延长营业的通知"
+
+    assert "KB-903" in index.docs_meta
+    assert any(chunk.startswith("## 怎么退卡？") for chunk in htm_chunks)
+
+
+def test_alias_table_uses_canonical_column_and_avoids_generic_english_poisoning(tmp_path):
+    _write_doc(
+        tmp_path,
+        "KB-901_aliases.md",
+        "# 别名词典\n\n"
+        "| 门店编号 | 数据库写法 | 常见别名 |\n"
+        "|---|---|---|\n"
+        "| S01 | Super Souper | SS、汤面店 |\n\n"
+        "| 数据库写法 | 常见别名 |\n"
+        "|---|---|\n"
+        "| 冷萃乌龙茶 | Cold Brew Oolong |\n"
+        "| 三文鱼poke | Salmon Poke |\n",
+    )
+    _write_doc(
+        tmp_path,
+        "KB-902_email.txt",
+        "Subject: Cold Chain Delivery Failure\n\n"
+        "The cold chain reefer truck broke down. All salmon pallets were rejected. "
+        "We will issue a credit note of CNY 8,600 for the settlement.\n",
+    )
+    _write_doc(
+        tmp_path,
+        "KB-903_tea.md",
+        "# 新品上市\n冷萃乌龙茶首月目标销量 5000 杯。\n",
+    )
+
+    index = build_index(tmp_path)
+    retriever = Retriever(index, date(2026, 9, 1))
+
+    assert index.aliases.store_code_of.get("Super Souper") == "S01"
+    assert index.aliases.resolve("汤面店") == "Super Souper"
+    assert "冷萃乌龙茶" not in index.aliases.strict_mentions("Tasman Cold Chain Seafood")
+
+    tea_hits = retriever.search("冷萃乌龙茶目标销量", top_k=3).hits
+    assert tea_hits[0].doc_id == "KB-903"
+
+    incident_hits = retriever.search("冷链车坏了供应商怎么赔", top_k=2).hits
+    assert any(hit.doc_id == "KB-902" and not hit.padded for hit in incident_hits)
