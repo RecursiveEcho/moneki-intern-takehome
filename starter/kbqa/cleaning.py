@@ -26,14 +26,19 @@ REMOVAL_REASONS = (
 )
 
 
-def normalise_id(value: Optional[str]) -> str:
+def _as_text(value: object) -> str:
+    """把标量字段安全转为去空白文本，避免数值型字段调用 strip 报错或 0 值被当空。"""
+    return "" if value is None else str(value).strip()
+
+
+def normalise_id(value: object) -> str:
     """KB-001 §2.1：去首尾空白并转大写。`s01`、`S01 `、` p06` 都是可恢复的写法。"""
-    return (value or "").strip().upper()
+    return _as_text(value).upper()
 
 
-def parse_date(value: Optional[str]) -> Optional[date]:
+def parse_date(value: object) -> Optional[date]:
     """KB-001 §2.2：三种格式，`DD-MM-YYYY` 日在前。解析不了的返回 None。"""
-    text = (value or "").strip()
+    text = _as_text(value)
     if not text:
         return None
     for pattern, order in ((_ISO, "ymd"), (_SLASH, "ymd"), (_DAY_FIRST, "dmy")):
@@ -49,11 +54,15 @@ def parse_date(value: Optional[str]) -> Optional[date]:
     return None
 
 
-def parse_amount(value: Optional[str]) -> tuple[Optional[Decimal], str]:
+def parse_amount(value: object) -> tuple[Optional[Decimal], str]:
     """按元解析实收金额，保留原始精度供七字段判重。"""
-    text = (value or "").strip()
-    if text.startswith(("¥", "￥")):
-        text = text[1:].strip()
+    text = _as_text(value)
+    if text.startswith(("+", "-")):
+        sign, rest = text[0], text[1:].lstrip()
+        if rest.startswith(("¥", "￥")):
+            text = sign + rest[1:].lstrip()
+    elif text.startswith(("¥", "￥")):
+        text = text[1:].lstrip()
     if not text:
         return None, "empty"
     try:
@@ -65,9 +74,9 @@ def parse_amount(value: Optional[str]) -> tuple[Optional[Decimal], str]:
     return amount, "ok"
 
 
-def parse_qty(value: Optional[str]) -> Optional[int]:
+def parse_qty(value: object) -> Optional[int]:
     """KB-001 §2.4：按整数解析。解析不了的按 0 处理，会被 §3.3 剔除。"""
-    text = (value or "").strip()
+    text = _as_text(value)
     if not text:
         return None
     try:
@@ -137,8 +146,8 @@ def clean_rows(
         if product_id not in product_ids:
             report.removed["5_product_not_in_products"] += 1
             continue
-        order_id = (row["order_id"] or "").strip()
-        payment = (row["payment"] or "").strip()
+        order_id = _as_text(row["order_id"])
+        payment = _as_text(row["payment"])
         line_fields = (order_id, day.isoformat(), store_id, product_id, qty)
         key = (*line_fields, amount, payment)
         if key in seen:
