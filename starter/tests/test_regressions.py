@@ -318,3 +318,36 @@ def test_api_fixture_does_not_replace_other_retrievers(client, tmp_path):
     result = Retriever(index, date(2026, 9, 1)).search("alpha", top_k=1)
 
     assert result.hits[0].doc_id == "KB-901"
+
+
+def test_cleaning_accepts_numeric_fields_and_leading_sign_currency():
+    rows = [
+        {**_sale("num", "2026-06-01", "P01", 1, 18.5), "qty": 1, "amount": 18.5},
+        {**_sale("zero-float", "2026-06-01", "P01", 2, 0.0), "qty": 2, "amount": 0.0},
+        _sale("lead-sign", "2026-06-01", "P01", "1", "-¥38.00"),
+        _sale("lead-space", "2026-06-01", "P01", "1", "- ¥ 4.50"),
+        _sale("double-sign", "2026-06-01", "P01", "1", "-¥-38.00"),
+        {**_sale("whole-float", "2026-06-01", "P01", 1.0, "12.00"), "qty": 1.0},
+        {**_sale("frac-float", "2026-06-01", "P01", 1.5, "12.00"), "qty": 1.5},
+    ]
+
+    kept, report = clean_rows(rows, {"S01"}, {"P01"})
+
+    assert [(row[0], row[4], row[5]) for row in kept] == [
+        ("num", 1, 1850),
+        ("zero-float", 2, 0),
+        ("lead-sign", 1, -3800),
+        ("lead-space", 1, -450),
+        ("whole-float", 1, 1200),
+    ]
+    assert report.kept_rows == 5
+    assert (report.kept_sales_rows, report.kept_refund_rows) == (2, 2)
+    assert report.note_unparseable_amount == 1
+
+
+def test_metrics_rejects_compact_iso_date_without_hyphens(client):
+    summary = client.get("/api/metrics/summary", params={"start": "20260601", "end": "20260630"})
+    daily = client.get("/api/metrics/daily", params={"start": "20260601", "end": "20260630"})
+
+    assert summary.status_code == 400
+    assert daily.status_code == 400
