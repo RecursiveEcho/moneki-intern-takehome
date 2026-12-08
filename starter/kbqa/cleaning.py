@@ -7,7 +7,7 @@ import re
 import sqlite3
 from dataclasses import dataclass, field
 from datetime import date
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import Path
 from typing import Iterable, Optional
 
@@ -49,21 +49,20 @@ def parse_date(value: Optional[str]) -> Optional[date]:
     return None
 
 
-def parse_amount(value: Optional[str]) -> tuple[Optional[int], str]:
-    """返回 (分, 状态)。状态取值：`ok`、`empty`、`bad`。
-
-    KB-001 §2.3 与 §3.2：`¥38.00` 与 `38.00` 是同一个金额；空金额直接剔除，**不回填**。
-    """
+def parse_amount(value: Optional[str]) -> tuple[Optional[Decimal], str]:
+    """按元解析实收金额，保留原始精度供七字段判重。"""
     text = (value or "").strip()
     if text.startswith(("¥", "￥")):
         text = text[1:].strip()
     if not text:
         return None, "empty"
     try:
-        cents = int((Decimal(text) * 100).to_integral_value())
-    except (InvalidOperation, ValueError):
+        amount = Decimal(text)
+    except InvalidOperation:
         return None, "bad"
-    return cents, "ok"
+    if not amount.is_finite():
+        return None, "bad"
+    return amount, "ok"
 
 
 def parse_qty(value: Optional[str]) -> Optional[int]:
@@ -120,8 +119,8 @@ def clean_rows(
         if day is None:
             report.removed["1_unparseable_date"] += 1
             continue
-        cents, status = parse_amount(row["amount"])
-        if status != "ok":
+        amount, status = parse_amount(row["amount"])
+        if amount is None:
             report.removed["2_empty_amount"] += 1
             if status == "bad":
                 report.note_unparseable_amount += 1
@@ -140,13 +139,15 @@ def clean_rows(
             continue
         order_id = (row["order_id"] or "").strip()
         payment = (row["payment"] or "").strip()
-        key = (order_id, day.isoformat(), store_id, product_id, qty, cents, payment)
+        line_fields = (order_id, day.isoformat(), store_id, product_id, qty)
+        key = (*line_fields, amount, payment)
         if key in seen:
             report.removed["6_duplicate_row"] += 1
             continue
         seen.add(key)
+        cents = int(amount.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP) * 100)
         is_refund = int(cents < 0)
-        kept.append(key + (is_refund,))
+        kept.append((*line_fields, cents, payment, is_refund))
         report.kept_refund_rows += is_refund
         report.kept_sales_rows += int(cents > 0)
     report.kept_rows = len(kept)
