@@ -526,3 +526,122 @@ def test_retrieve_prefers_current_year_and_excludes_deprecated_without_successor
     old_hits = service.retrieve("旧版门禁规则是什么", top_k=2)["results"]
     assert old_hits[0]["doc_id"] == "KB-905"
     assert old_hits[0]["padded"] is False
+
+
+def test_settings_isolates_index_path_for_custom_var_dir(monkeypatch, tmp_path):
+    from kbqa.config import PROJECT_DIR, load_settings
+
+    monkeypatch.delenv("VAR_DIR", raising=False)
+    default_settings = load_settings()
+    assert default_settings.index_path == PROJECT_DIR / ".cache" / "index.json"
+
+    custom_var = tmp_path / "custom_var"
+    monkeypatch.setenv("VAR_DIR", str(custom_var))
+    custom_settings = load_settings()
+    assert custom_settings.index_path == (custom_var / "index.json").resolve()
+
+
+def test_end_to_end_swap_data_and_rules_rebuild(monkeypatch, tmp_path):
+    from kbqa import config, rebuild
+
+    data_dir = tmp_path / "data"
+    kb_dir = tmp_path / "kb"
+    var_dir = tmp_path / "var"
+    data_dir.mkdir()
+    kb_dir.mkdir()
+
+    with sqlite3.connect(data_dir / "pos.db") as conn:
+        conn.execute("CREATE TABLE stores (store_id TEXT PRIMARY KEY, store_name TEXT, category TEXT, district TEXT)")
+        conn.execute(
+            "CREATE TABLE products (product_id TEXT PRIMARY KEY, product_name TEXT, product_category TEXT, unit_price REAL)"
+        )
+        conn.execute(
+            "CREATE TABLE sales (order_id TEXT, date TEXT, store_id TEXT, product_id TEXT, qty, amount, payment TEXT)"
+        )
+        conn.execute("INSERT INTO stores VALUES ('S01', 'Alpha Cafe', '饮品', '徐汇')")
+        conn.execute("INSERT INTO products VALUES ('P01', '冷萃乌龙茶', '茶饮', 18.0)")
+        conn.execute("INSERT INTO products VALUES ('P02', '三文鱼饭', '主食', 38.0)")
+        conn.executemany(
+            "INSERT INTO sales VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [
+                ("O1", "2026-06-01", "s01 ", "P01", 1, 18.0, "微信"),
+                ("O1", "2026/6/1", "S01", "P01", "1", "18.00", "微信"),  # 完全重复
+                ("O1", "01-06-2026", "S01", "P02", 2, "¥38.00", "微信"),  # 同单不同商品
+                ("O1", "2026-06-02", "S01", "P01", 1, "-¥6.00", "微信"),  # 次日退款
+                ("O2", "2026-06-02", "S01", "P01", 1, 0.0, "现金"),  # 零元行
+                ("O3", "2026-06-03", "S99", "P01", 1, 20.0, "现金"),  # 脏门店
+            ],
+        )
+
+    (kb_dir / "README.md").write_text("# 说明文件，无 KB 编号", encoding="utf-8")
+    (kb_dir / "KB-901_aliases.md").write_text(
+        "# 别名词典\n\n"
+        "| 门店编号 | 数据库写法 | 常见别名 |\n"
+        "|---|---|---|\n"
+        "| S01 | Alpha Cafe | 阿尔法店 |\n\n"
+        "| 数据库写法 | 常见别名 |\n"
+        "|---|---|\n"
+        "| 冷萃乌龙茶 | Cold Brew Oolong |\n"
+        "| 三文鱼饭 | Salmon Bowl |\n",
+        encoding="utf-8",
+    )
+    (kb_dir / "KB-902_refund_v1.md").write_bytes(
+        "\ufeff---\ntitle: 退款政策 v1\neffective_from: 2026-01-01\nsuperseded_by: KB-903\n---\n"
+        "# 退款政策 v1\n5 月规则：7 天内凭小票退单。".encode("utf-8")
+    )
+    (kb_dir / "KB-903_refund_v2.md").write_text(
+        "---\ntitle: 退款政策 v2\neffective_from: 2026-06-15\n---\n"
+        "# 退款政策 v2\n6 月 15 日起：24 小时内自助退款。",
+        encoding="utf-8",
+    )
+    (kb_dir / "KB-904_faq.htm").write_text(
+        "<html><body><h1>FAQ</h1><h2>发票怎么开？</h2><p>小程序自助开票。</p></body></html>",
+        encoding="utf-8",
+    )
+    (kb_dir / "KB-905_hours.txt").write_bytes(
+        "OA 导出抬头\n\n标题：营业时间通知\n\n阿尔法店周五延长到 23:00。\n".encode("gb18030")
+    )
+    (kb_dir / "KB-906_old_badge.md").write_text(
+        "---\ntitle: 旧工牌规范\nstatus: 已废止\neffective_from: 2025-01-01\nupdated_at: 2026-02-01\n---\n"
+        "# 旧工牌规范\n工牌需佩戴在左胸。",
+        encoding="utf-8",
+    )
+    (kb_dir / "KB-907_email.txt").write_text(
+        "Subject: Cold Chain Delivery Failure\n\n"
+        "Salmon shipment rejected due to cold chain failure. Credit note CNY 5,000 issued.\n",
+        encoding="utf-8",
+    )
+
+    repo_cache = config.PROJECT_DIR / ".cache" / "index.json"
+    before_bytes = repo_cache.read_bytes() if repo_cache.exists() else None
+
+    monkeypatch.setenv("DATA_DIR", str(data_dir))
+    monkeypatch.setenv("KB_DIR", str(kb_dir))
+    monkeypatch.setenv("VAR_DIR", str(var_dir))
+    assert rebuild.main() == 0
+
+    if before_bytes is not None:
+        assert repo_cache.read_bytes() == before_bytes
+    assert (var_dir / "index.json").exists()
+
+    service = Service(config.load_settings())
+    health = service.health()
+    assert health["kb_docs"] == 7
+    assert health["valid_sales_rows"] == 3
+
+    summary = service.metrics_summary("2026-06-01", "2026-06-03")
+    assert (summary["net_revenue"], summary["refund_amount"], summary["orders"], summary["aov"], summary["qty"]) == (
+        50.0, 6.0, 1, 50.0, 2
+    )
+    daily = service.metrics_daily("2026-06-01", "2026-06-03")["days"]
+    assert daily == [
+        {"date": "2026-06-01", "net_revenue": 56.0, "orders": 1, "aov": 56.0},
+        {"date": "2026-06-02", "net_revenue": -6.0, "orders": 0, "aov": None},
+        {"date": "2026-06-03", "net_revenue": 0.0, "orders": 0, "aov": None},
+    ]
+
+    assert service.retrieve("5月外卖怎么退款", top_k=3)["results"][0]["doc_id"] == "KB-902"
+    assert service.retrieve("现在外卖怎么退款", top_k=3)["results"][0]["doc_id"] == "KB-903"
+    assert service.retrieve("发票怎么开", top_k=3)["results"][0]["doc_id"] == "KB-904"
+    assert service.retrieve("阿尔法店周五营业到几点", top_k=3)["results"][0]["doc_id"] == "KB-905"
+    assert service.retrieve("冷链断供供应商赔了多少", top_k=3)["results"][0]["doc_id"] == "KB-907"
