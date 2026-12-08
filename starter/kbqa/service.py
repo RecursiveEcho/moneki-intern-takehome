@@ -18,7 +18,7 @@ from .llm import LLMClient, LLMError
 from .planner import Planner
 from .retriever import Retriever
 from .sessions import SessionStore
-from .timeparse import single_query_day
+from .timeparse import retrieve_time_scope
 from .toolspec import TOOL_NAMES, TOOLS
 from .tools import DataTools
 from .trace import Trace, TraceStore
@@ -84,6 +84,20 @@ class Service:
     def metrics_daily(self, start: str, end: str, store_id=None, product_id=None) -> dict:
         return self.tools.daily_metrics(start, end, store_id, product_id)
 
+    def _single_store_hint(self, query: str) -> Optional[str]:
+        catalog = getattr(self, "catalog", None)
+        if catalog is None:
+            return None
+        codes = {code.upper() for code in re.findall(r"\bs\d{2,}\b", query.lower())}
+        valid_codes = set(catalog.store_ids())
+        matched_codes = codes & valid_codes
+        if len(matched_codes) > 1:
+            return None
+        store_id, unknown = catalog.find_store(query)
+        if unknown or not store_id:
+            return None
+        return store_id
+
     def retrieve(self, query: str, top_k: int = 5) -> dict:
         """契约 §4：片段够就恰好给 top_k 条，不够才少给。
 
@@ -91,9 +105,15 @@ class Service:
         """
         wanted = max(1, min(int(top_k or 5), len(self.index.chunks) or 1))
         query = query or ""
-        as_of = single_query_day(query, self.settings.today)
+        as_of, historical, year = retrieve_time_scope(query, self.settings.today)
+        store_id = self._single_store_hint(query)
         result = self.retriever.search(
-            query, top_k=wanted, as_of=as_of, historical=False if as_of is not None else None
+            query,
+            top_k=wanted,
+            as_of=as_of,
+            store_id=store_id,
+            year=year,
+            historical=historical,
         )
         return {"results": [hit.as_result() for hit in result.hits]}
 

@@ -20,6 +20,9 @@ _WEEK = re.compile(r"第\s*(%s)\s*周" % _NUM)
 _RANGE = r"(?:到|至|~|～|-|—|–)"
 _MONTH_DAY = re.compile(rf"({_NUM})月({_NUM})[日号]")
 _ANOTHER_DAY = re.compile(rf"(?:{_RANGE}|、|和|与|及|或)(?:{_NUM})[日号]")
+_SINGLE_MONTH = re.compile(rf"(?<![\d一二三四五六七八九十个半近前后满每第首当本上])({_NUM})月(?:份)?")
+_BEFORE_SUFFIX = re.compile(r"(?:之前|以前|前)")
+_ANOTHER_MONTH = re.compile(rf"(?:{_RANGE}|、|和|与|及|或)(?:{_NUM})月")
 
 #: 成段的说法。先匹配这些，匹配到的片段从文本里抠掉，避免被当成两个孤立日期。
 _DATE_RANGE = re.compile(
@@ -160,6 +163,45 @@ def single_query_day(text: str, today: date) -> Optional[date]:
         return date(year, month, day)
     except ValueError:
         return None
+
+
+def retrieve_time_scope(text: str, today: date) -> tuple[Optional[date], Optional[bool], Optional[int]]:
+    """为 `/api/retrieve` 解析时点与年份：(as_of, historical, year)。"""
+    from .entities import wants_historical
+
+    cleaned = _FULL_DATE.sub(r"\1年\2月\3日", (text or "").replace(" ", ""))
+    year_match = _YEAR.search(cleaned)
+    if "去年" in cleaned:
+        explicit_year: Optional[int] = today.year - 1
+    elif year_match:
+        explicit_year = int(year_match.group(1))
+    elif "今年" in cleaned or "本年" in cleaned:
+        explicit_year = today.year
+    else:
+        explicit_year = None
+
+    day = single_query_day(text, today)
+    if day is not None:
+        dates = list(_MONTH_DAY.finditer(cleaned))
+        before = bool(dates and _BEFORE_SUFFIX.match(cleaned, dates[0].end()))
+        as_of = day - timedelta(days=1) if before else day
+        return as_of, False, as_of.year
+
+    if not _MONTH_DAY.search(cleaned):
+        months = list(_SINGLE_MONTH.finditer(cleaned))
+        if len(months) == 1 and not _ANOTHER_MONTH.match(cleaned, months[0].end()):
+            month = cn_number(months[0].group(1))
+            if month is not None and 1 <= month <= 12:
+                target_year = explicit_year or today.year
+                if _BEFORE_SUFFIX.match(cleaned, months[0].end()):
+                    as_of = date(target_year, month, 1) - timedelta(days=1)
+                else:
+                    as_of = min(date(target_year, month, monthrange(target_year, month)[1]), today)
+                return as_of, False, as_of.year
+
+    historical = True if wants_historical(text) else None
+    year = explicit_year if explicit_year is not None else (None if historical else today.year)
+    return None, historical, year
 
 
 def _has_relative_now(text: str) -> bool:

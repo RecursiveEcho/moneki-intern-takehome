@@ -46,6 +46,7 @@ ESTIMATE_DOC_PENALTY = 0.7
 #: top-k 里一篇文档最多占一格：多留几篇不同的文档，比同一篇留两段有用；
 #: 回答需要更多段落时另外按 doc_id 取。
 MAX_CHUNKS_PER_DOC = 1
+_DEPRECATED_STATUSES = frozenset({"已废止", "作废", "废止"})
 
 
 @dataclass
@@ -138,6 +139,10 @@ class Retriever:
         ends = self._effective_to.get(doc_id)
         if ends and as_of.isoformat() >= ends:
             return "该版本自 %s 起已被 %s 取代" % (ends, meta.get("superseded_by"))
+        if doc_id not in self._effective_to and meta.get("status") in _DEPRECATED_STATUSES:
+            retired = meta.get("updated_at")
+            if not retired or as_of.isoformat() >= retired:
+                return "该文档状态为%s" % meta.get("status")
         starts = meta.get("effective_from")
         if starts and starts > as_of.isoformat() and doc_id in self._in_chain:
             return "该版本自 %s 起才生效，晚于问题所指的 %s" % (starts, as_of.isoformat())
@@ -208,7 +213,8 @@ class Retriever:
         if not historical:
             return 1.0
         meta = self.index.docs_meta.get(doc_id, {})
-        return 1.6 if meta.get("superseded_by") else 0.8
+        deprecated = bool(meta.get("superseded_by")) or meta.get("status") in _DEPRECATED_STATUSES
+        return 1.6 if deprecated else 0.8
 
     def _bridge_scores(self, query: str, allowed: set[int]) -> dict[int, float]:
         """用通用中英商贸词对补充英文文档命中，避免只靠单一商品词导致排序边缘化。"""
