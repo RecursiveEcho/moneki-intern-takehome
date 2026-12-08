@@ -450,3 +450,79 @@ def test_alias_table_uses_canonical_column_and_avoids_generic_english_poisoning(
 
     incident_hits = retriever.search("冷链车坏了供应商怎么赔", top_k=2).hits
     assert any(hit.doc_id == "KB-902" and not hit.padded for hit in incident_hits)
+
+
+def test_retrieve_uses_month_and_before_date_for_policy_selection(tmp_path):
+    _write_doc(
+        tmp_path,
+        "KB-901_refund_v1.md",
+        "---\ntitle: 退款政策 v1\neffective_from: 2025-10-01\nsuperseded_by: KB-902\n---\n"
+        "# 退款政策 v1\n外卖订单购买后 7 天内可申请退款。",
+    )
+    _write_doc(
+        tmp_path,
+        "KB-902_refund_v2.md",
+        "---\ntitle: 退款政策 v2\neffective_from: 2026-06-15\n---\n"
+        "# 退款政策 v2\n外卖订单送达后 24 小时内可申请退款。",
+    )
+    service = Service.__new__(Service)
+    service.settings = SimpleNamespace(today=date(2026, 9, 1))
+    service.index = build_index(tmp_path)
+    service.retriever = Retriever(service.index, service.settings.today)
+
+    cases = [
+        ("2026年5月外卖多久能退", "KB-901"),
+        ("5月外卖多久能退", "KB-901"),
+        ("6月15日之前的旧版外卖退款规则", "KB-901"),
+        ("6月15日前的外卖退款规则", "KB-901"),
+        ("2026年6月15日当时的外卖退款规则", "KB-902"),
+    ]
+    for query, expected in cases:
+        top = service.retrieve(query, top_k=1)["results"][0]
+        assert top["doc_id"] == expected, query
+        assert not top["padded"], query
+
+
+def test_retrieve_prefers_current_year_and_excludes_deprecated_without_successor(tmp_path):
+    _write_doc(
+        tmp_path,
+        "KB-903_2025_promo.md",
+        "---\ntitle: 2025 年 618 活动方案\nstatus: 归档\neffective_from: 2025-06-18\n---\n"
+        "# 2025 年 618 活动方案\n618 活动方案全部门店参与，特价 ¥25，目标销量 300 份。",
+    )
+    _write_doc(
+        tmp_path,
+        "KB-904_2026_promo.md",
+        "---\ntitle: 2026 年 618 活动方案\nstatus: 现行\neffective_from: 2026-06-18\n---\n"
+        "# 2026 年 618 活动方案\n今年 618 活动方案仅限 S02，活动价 ¥29。",
+    )
+    _write_doc(
+        tmp_path,
+        "KB-905_old_rule.md",
+        "---\ntitle: 门禁旧规则\nstatus: 已废止\neffective_from: 2025-01-01\nupdated_at: 2026-03-01\n---\n"
+        "# 门禁旧规则\n门禁卡遗失需登记。",
+    )
+    _write_doc(
+        tmp_path,
+        "KB-906_new_rule.md",
+        "---\ntitle: 门禁现行规定\nstatus: 现行\neffective_from: 2026-03-01\n---\n"
+        "# 门禁现行规定\n门禁刷脸通行。",
+    )
+
+    service = Service.__new__(Service)
+    service.settings = SimpleNamespace(today=date(2026, 9, 1))
+    service.index = build_index(tmp_path)
+    service.retriever = Retriever(service.index, service.settings.today)
+
+    assert service.retrieve("618 活动方案是什么", top_k=2)["results"][0]["doc_id"] == "KB-904"
+    assert service.retrieve("去年 618 活动方案是什么", top_k=2)["results"][0]["doc_id"] == "KB-903"
+
+    current_hits = service.retrieve("门禁卡怎么处理", top_k=4)["results"]
+    assert current_hits[0]["doc_id"] == "KB-906"
+    deprecated_hit = next(item for item in current_hits if item["doc_id"] == "KB-905")
+    assert deprecated_hit["padded"] is True
+    assert deprecated_hit["filter_reason"]
+
+    old_hits = service.retrieve("旧版门禁规则是什么", top_k=2)["results"]
+    assert old_hits[0]["doc_id"] == "KB-905"
+    assert old_hits[0]["padded"] is False
