@@ -25,6 +25,22 @@ WINDOW_BOOST = 1.8
 DOC_PRIOR = 0.35
 #: 别名词典本身不是答案，得压一压，不然它永远排第一。
 ALIAS_DOC_PENALTY = 0.5
+#: 通用中英商贸桥接词权重（只匹配英文文档里实际出现的词，不影响纯中文文档）。
+BRIDGE_WEIGHT = 0.45
+#: 纯语言层中英商贸词对，不涉及任何具体文档内容或业务数字。
+_ZH_EN_BRIDGE: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
+    (("供应商", "供货商"), ("supplier", "procurement")),
+    (("赔付", "赔偿", "赔了", "赔"), ("credit", "settlement", "compensation", "claim")),
+    (("冷链", "冷藏", "制冷"), ("cold", "reefer", "refrigeration")),
+    (("断供", "缺货", "拒收", "退货", "故障"), ("rejected", "failure", "shortage", "delivery", "shipment", "disruption")),
+    (("邮件", "来信"), ("email", "mail", "subject")),
+    (("退款", "退钱"), ("refund",)),
+    (("发票",), ("invoice",)),
+    (("折扣", "打折"), ("discount",)),
+    (("过敏原", "过敏"), ("allergen", "allergy")),
+    (("营业时间",), ("hours",)),
+    (("多少钱", "金额", "价格", "费用"), ("price", "cny", "value", "cost", "amount")),
+)
 #: 周报、纪要里的数字是人工估的，问数字的时候给它们降点权。
 ESTIMATE_DOC_PENALTY = 0.7
 #: top-k 里一篇文档最多占一格：多留几篇不同的文档，比同一篇留两段有用；
@@ -148,7 +164,7 @@ class Retriever:
             factor *= STORE_HINT_BOOST
         if window and starts and window[0] <= starts <= window[1]:
             factor *= WINDOW_BOOST
-        if doc_id == self.index.aliases.source_doc:
+        if doc_id in self.index.aliases.source_docs or doc_id == self.index.aliases.source_doc:
             factor *= ALIAS_DOC_PENALTY
         if numeric and meta.get("estimates_only"):
             factor *= ESTIMATE_DOC_PENALTY
@@ -194,11 +210,24 @@ class Retriever:
         meta = self.index.docs_meta.get(doc_id, {})
         return 1.6 if meta.get("superseded_by") else 0.8
 
+    def _bridge_scores(self, query: str, allowed: set[int]) -> dict[int, float]:
+        """用通用中英商贸词对补充英文文档命中，避免只靠单一商品词导致排序边缘化。"""
+        lowered = query.lower()
+        weights: dict[str, float] = {}
+        for zh_markers, en_terms in _ZH_EN_BRIDGE:
+            if any(marker in lowered for marker in zh_markers):
+                for term in en_terms:
+                    if term in self.index.doc_freq:
+                        weights[term] = max(weights.get(term, 0.0), BRIDGE_WEIGHT)
+        if not weights:
+            return {}
+        return self.index.score_terms(weights, allowed)
+
     def _store_concepts(self, query: str) -> list[str]:
         import re
 
         found = []
-        for code in re.findall(r"\bs\d{2}\b", query.lower()):
+        for code in re.findall(r"\bs\d{2,}\b", query.lower()):
             canonical = self.index.aliases.by_store_code(code)
             if canonical:
                 found.append(canonical)
@@ -259,6 +288,8 @@ class Retriever:
         scores = self.index.score_terms(self._weights(query), allowed)
         concepts, expansions = self._concept_scores(query, allowed)
         for position, score in concepts.items():
+            scores[position] = scores.get(position, 0.0) + score
+        for position, score in self._bridge_scores(query, allowed).items():
             scores[position] = scores.get(position, 0.0) + score
         best_of_doc: dict[str, float] = {}
         for position, score in scores.items():

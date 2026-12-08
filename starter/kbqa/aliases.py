@@ -10,13 +10,23 @@ from .loader import Document
 from .tokenizer import normalise
 
 _SPLIT = re.compile(r"[、,，/;；]|\s{2,}")
-_STORE_CODE = re.compile(r"^S\d{2}$", re.I)
+_STORE_CODE = re.compile(r"^S\d{2,}$", re.I)
 _TABLE_ROW = re.compile(r"^\s*\|(.+)\|\s*$")
 _TABLE_SEP = re.compile(r"^\s*\|[\s:|-]+\|\s*$")
 
 #: 表头里出现这些词，就认为这张表是别名表。
 _CANON_HINTS = ("数据库写法", "标准写法", "canonical")
 _ALIAS_HINTS = ("别名", "叫法", "alias")
+#: 通用英语修饰词/泛词，不能单独作为某一个商品或门店的跨语言独占桥接词，避免“Cold Chain”串台到“Cold Brew Oolong”。
+_GENERIC_ENGLISH_TOKENS = frozenset(
+    "cold hot warm cool iced fresh sweet sour spicy mild rich light dark soft hard "
+    "crispy fried baked grilled roast roasted steamed boiled brew brewed blend style "
+    "classic original special house home daily super mega mini extra double triple "
+    "green black white brown golden yellow pink blue pure real natural organic good "
+    "best fine high free full half open close fast slow time date year month week "
+    "store shop room team pack note list menu item food meal dish bowl plate drink "
+    "water milk cream sauce oil salt sugar".split()
+)
 
 
 @dataclass
@@ -28,6 +38,7 @@ class AliasTable:
     store_code_of: dict[str, str] = field(default_factory=dict)
     """数据库写法 -> 门店编号（别名表里给了编号列时才有）。"""
     source_doc: str = ""
+    source_docs: list[str] = field(default_factory=list)
     _distinctive: Optional[dict[str, str]] = field(default=None, repr=False, compare=False)
 
     def to_json(self) -> dict:
@@ -36,15 +47,19 @@ class AliasTable:
             "aliases_of": self.aliases_of,
             "store_code_of": self.store_code_of,
             "source_doc": self.source_doc,
+            "source_docs": self.source_docs,
         }
 
     @classmethod
     def from_json(cls, payload: dict) -> "AliasTable":
+        source_doc = payload.get("source_doc") or ""
+        source_docs = list(payload.get("source_docs") or ([source_doc] if source_doc else []))
         return cls(
             canonical_of=payload.get("canonical_of") or {},
             aliases_of=payload.get("aliases_of") or {},
             store_code_of=payload.get("store_code_of") or {},
-            source_doc=payload.get("source_doc") or "",
+            source_doc=source_doc,
+            source_docs=source_docs,
         )
 
     def resolve(self, phrase: str) -> str:
@@ -103,7 +118,7 @@ class AliasTable:
             for canonical, names in self.aliases_of.items():
                 for name in names:
                     for token in tokenize(name):
-                        if len(token) >= 4 and token.isascii():
+                        if len(token) >= 4 and token.isascii() and token not in _GENERIC_ENGLISH_TOKENS:
                             owners.setdefault(token, set()).add(canonical)
             self._distinctive = {
                 token: next(iter(holders))
@@ -154,7 +169,7 @@ class AliasTable:
         extra: list[str] = []
         lowered = normalise(text)
         mentioned = list(self.mentions(text))
-        for code in re.findall(r"\bs\d{2}\b", lowered):
+        for code in re.findall(r"\bs\d{2,}\b", lowered):
             canonical = self.by_store_code(code)
             if canonical and canonical not in mentioned:
                 mentioned.append(canonical)
@@ -200,7 +215,15 @@ def build_alias_table(documents: list[Document]) -> AliasTable:
     for document in documents:
         for header, rows in _tables(document.text):
             lowered = [cell.lower() for cell in header]
-            if not any(hint in cell for cell in lowered for hint in _CANON_HINTS):
+            canon_col = next(
+                (
+                    position
+                    for position, cell in enumerate(lowered)
+                    if any(hint in cell for hint in _CANON_HINTS)
+                ),
+                None,
+            )
+            if canon_col is None:
                 continue
             alias_columns = [
                 position
@@ -210,16 +233,18 @@ def build_alias_table(documents: list[Document]) -> AliasTable:
             if not alias_columns:
                 continue
             table.source_doc = document.doc_id
+            if document.doc_id not in table.source_docs:
+                table.source_docs.append(document.doc_id)
             for row in rows:
-                if not row or not row[0]:
+                if canon_col >= len(row) or not row[canon_col].strip():
                     continue
-                canonical = row[0].strip()
+                canonical = row[canon_col].strip()
                 names = [canonical]
                 for column in alias_columns:
                     if column < len(row):
                         names.extend(_split_aliases(row[column]))
-                for cell in row[1:]:
-                    if _STORE_CODE.match(cell.strip()):
+                for position, cell in enumerate(row):
+                    if position != canon_col and _STORE_CODE.match(cell.strip()):
                         table.store_code_of[canonical] = cell.strip().upper()
                 unique: list[str] = []
                 for name in names:

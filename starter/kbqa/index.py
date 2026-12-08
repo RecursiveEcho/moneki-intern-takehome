@@ -15,7 +15,7 @@ from .chunker import CHUNKER_VERSION, Chunk, chunk_documents
 from .loader import SUPPORTED_SUFFIXES, Document, load_knowledge_base
 from .tokenizer import TOKENIZER_VERSION, tokenize
 
-INDEX_VERSION = "bm25-5"
+INDEX_VERSION = "bm25-6"
 K1 = 1.5
 B = 0.75
 

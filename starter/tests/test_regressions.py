@@ -391,7 +391,6 @@ def test_loader_handles_utf8_bom_htm_yaml_stores_and_oa_titles(tmp_path):
     ml_doc = load_document(tmp_path / "KB-902_multiline.md")
     oa_doc = load_document(tmp_path / "KB-904_oa.txt")
     index = build_index(tmp_path)
-    htm_chunks = [c.source_text for c in index.chunks_of("KB-903")]
 
     assert bom_doc is not None
     assert (bom_doc.title, bom_doc.status, bom_doc.superseded_by) == ("BOM 规则", "已废止", "KB-902")
@@ -407,7 +406,10 @@ def test_loader_handles_utf8_bom_htm_yaml_stores_and_oa_titles(tmp_path):
     assert oa_doc.title == "关于门店延长营业的通知"
 
     assert "KB-903" in index.docs_meta
-    assert any(chunk.startswith("## 怎么退卡？") for chunk in htm_chunks)
+    assert any(
+        chunk.heading.endswith("怎么退卡？") and chunk.source_text.startswith("怎么退卡？")
+        for chunk in index.chunks_of("KB-903")
+    )
 
 
 def test_alias_table_uses_canonical_column_and_avoids_generic_english_poisoning(tmp_path):

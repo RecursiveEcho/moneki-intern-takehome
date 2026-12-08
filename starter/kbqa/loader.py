@@ -10,12 +10,12 @@ from html.parser import HTMLParser
 from pathlib import Path
 from typing import Optional
 
-SUPPORTED_SUFFIXES = {".md", ".markdown", ".txt", ".html"}
+SUPPORTED_SUFFIXES = {".md", ".markdown", ".txt", ".html", ".htm"}
 
 #: 文件名开头的编号就是 doc_id，与文件格式无关（契约 §0）。
 _DOC_ID = re.compile(r"^(KB-\d+)")
 _FRONT_MATTER = re.compile(r"^---\s*\n(.*?)\n---\s*\n?", re.S)
-_STORE_CODE = re.compile(r"\bS\d{2}\b")
+_STORE_CODE = re.compile(r"\bS\d{2,}\b")
 
 #: 正文里的生效日期：优先“自 2026 年 8 月 15 日起”“生效日期：2026-07-01”这类明确写法。
 _CN_DATE = r"(\d{4})\s*[-/年]\s*(\d{1,2})\s*[-/月]\s*(\d{1,2})\s*日?"
@@ -78,14 +78,14 @@ class Document:
 
 
 class _VisibleText(HTMLParser):
-    """只留可见正文，脚本、样式、导航这些标签里的内容不要。"""
+    """只留可见正文，脚本、样式、导航这些标签里的内容不要；保留 h1-h6 为标题行。"""
 
     #: 这些标签的内容不是可见正文。`meta`、`link` 是空元素，没有结束标签，
     #: 所以不能用它们加减深度，否则计数永远回不到 0，正文会整篇丢掉。
     SKIP = {"script", "style", "head", "title", "nav", "footer"}
+    HEADINGS = {"h1": 1, "h2": 2, "h3": 3, "h4": 4, "h5": 5, "h6": 6}
     BLOCK = {
-        "p", "div", "br", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6",
-        "section", "header", "table", "ul", "ol", "article",
+        "p", "div", "br", "li", "tr", "section", "header", "table", "ul", "ol", "article",
     }
 
     def __init__(self) -> None:
@@ -94,12 +94,18 @@ class _VisibleText(HTMLParser):
         self._skip_depth = 0
         self.title = ""
         self._in_title = False
+        self._heading_level = 0
+        self._heading_parts: list[str] = []
 
     def handle_starttag(self, tag, attrs):
         if tag == "title":
             self._in_title = True
         if tag in self.SKIP:
             self._skip_depth += 1
+        elif tag in self.HEADINGS and self._skip_depth == 0:
+            self._heading_level = self.HEADINGS[tag]
+            self._heading_parts = []
+            self.parts.append("\n")
         elif tag in self.BLOCK:
             self.parts.append("\n")
 
@@ -108,6 +114,13 @@ class _VisibleText(HTMLParser):
             self._in_title = False
         if tag in self.SKIP and self._skip_depth:
             self._skip_depth -= 1
+        elif tag in self.HEADINGS and self._heading_level == self.HEADINGS[tag]:
+            heading = re.sub(r"[ \t]+", " ", " ".join(self._heading_parts)).strip()
+            if heading and self._skip_depth == 0:
+                self.parts.append("%s %s" % ("#" * self._heading_level, heading))
+                self.parts.append("\n")
+            self._heading_level = 0
+            self._heading_parts = []
         elif tag in self.BLOCK:
             self.parts.append("\n")
 
@@ -116,7 +129,11 @@ class _VisibleText(HTMLParser):
             self.title += data.strip()
             return
         if self._skip_depth == 0 and data.strip():
-            self.parts.append(re.sub(r"[ \t]+", " ", data.strip()))
+            cleaned = re.sub(r"[ \t]+", " ", data.strip())
+            if self._heading_level:
+                self._heading_parts.append(cleaned)
+            else:
+                self.parts.append(cleaned)
 
     def text(self) -> str:
         joined = "".join(
@@ -127,8 +144,8 @@ class _VisibleText(HTMLParser):
 
 
 def decode_bytes(raw: bytes, path: Path, warnings: list[str]) -> str:
-    """先试 UTF-8，失败再试 GB18030（T6：KB-062 是 GBK 导出）。"""
-    for encoding in ("utf-8", "gb18030"):
+    """先试 UTF-8（自动剥离 BOM），失败再试 GB18030（T6：KB-062 是 GBK 导出）。"""
+    for encoding in ("utf-8-sig", "gb18030"):
         try:
             return raw.decode(encoding)
         except UnicodeDecodeError:
@@ -138,23 +155,42 @@ def decode_bytes(raw: bytes, path: Path, warnings: list[str]) -> str:
 
 
 def parse_front_matter(text: str) -> tuple[dict, str]:
-    """极简 YAML 头解析：`key: value` 与 `key: [a, b]`，够用且不引依赖。"""
+    """极简 YAML 头解析：支持 `key: value`、`key: [a, b]` 与多行 `- item` 列表。"""
     match = _FRONT_MATTER.match(text)
     if not match:
         return {}, text
     meta: dict = {}
+    current_list_key: Optional[str] = None
     for line in match.group(1).splitlines():
-        if not line.strip() or line.lstrip().startswith("#") or ":" not in line:
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        stripped = line.strip()
+        if current_list_key and stripped.startswith("- "):
+            item = stripped[2:].strip().strip("'\"")
+            if item:
+                meta[current_list_key].append(item)
+            continue
+        current_list_key = None
+        if ":" not in line:
             continue
         key, _, value = line.partition(":")
+        key = key.strip()
         value = value.strip()
-        if value.startswith("[") and value.endswith("]"):
-            meta[key.strip()] = [
+        if not value:
+            meta[key] = []
+            current_list_key = key
+        elif value.startswith("[") and value.endswith("]"):
+            meta[key] = [
                 item.strip().strip("'\"") for item in value[1:-1].split(",") if item.strip()
             ]
         else:
-            meta[key.strip()] = value.strip().strip("'\"")
+            meta[key] = value.strip("'\"")
     return meta, text[match.end():]
+
+
+def _scalar(meta: dict, key: str) -> str:
+    value = meta.get(key)
+    return value.strip() if isinstance(value, str) else ""
 
 
 def _as_date(value) -> Optional[date]:
@@ -203,7 +239,8 @@ def _effective_from_body(text: str) -> Optional[date]:
 
 
 def _title_from_body(text: str, fallback: str) -> str:
-    for line in text.splitlines():
+    first_line = ""
+    for line in text.splitlines()[:30]:
         stripped = line.strip().lstrip("#").strip()
         if not stripped or set(stripped) <= set("=-*_ "):
             continue
@@ -211,10 +248,11 @@ def _title_from_body(text: str, fallback: str) -> str:
             continue
         if stripped.startswith("Subject:"):
             return stripped.split(":", 1)[1].strip()
-        if stripped.startswith("标题：") or stripped.startswith("标题:"):
+        if stripped.startswith(("标题：", "标题:")):
             return stripped.split("：", 1)[-1].split(":", 1)[-1].strip()
-        return stripped[:80]
-    return fallback
+        if not first_line:
+            first_line = stripped[:80]
+    return first_line or fallback
 
 
 def load_document(path: Path) -> Optional[Document]:
@@ -240,23 +278,30 @@ def load_document(path: Path) -> Optional[Document]:
         meta = {"title": html_title.split("-")[0].strip() or html_title}
 
     declared = meta.get("stores")
-    stores = declared or _sorted_unique(_STORE_CODE.findall(text))
-    doc_type = str(meta.get("type") or "").strip()
+    if isinstance(declared, str):
+        declared_stores = [item.strip() for item in re.split(r"[,，、\s]+", declared) if item.strip()]
+    elif isinstance(declared, list):
+        declared_stores = [str(item).strip() for item in declared if str(item).strip()]
+    else:
+        declared_stores = []
+    stores = declared_stores or _sorted_unique(_STORE_CODE.findall(text))
+    doc_type = _scalar(meta, "type")
     if not doc_type:
         doc_type = _guess_type(path.name, text)
+    superseded_by = _scalar(meta, "superseded_by") or None
     return Document(
         doc_id=match.group(1),
-        title=str(meta.get("title") or _title_from_body(text, path.stem)).strip(),
+        title=(_scalar(meta, "title") or _title_from_body(text, path.stem)).strip(),
         text=text.strip("\n"),
         path=path,
         fmt=fmt,
         doc_type=doc_type,
-        status=str(meta.get("status") or "现行").strip(),
-        effective_from=_as_date(meta.get("effective_from")) or _effective_from_body(text),
-        superseded_by=(str(meta.get("superseded_by")).strip() if meta.get("superseded_by") else None),
+        status=_scalar(meta, "status") or "现行",
+        effective_from=_as_date(_scalar(meta, "effective_from")) or _effective_from_body(text),
+        superseded_by=superseded_by,
         stores=[s.upper() for s in stores],
-        stores_explicit=bool(declared),
-        updated_at=_as_date(meta.get("updated_at")),
+        stores_explicit=bool(declared_stores),
+        updated_at=_as_date(_scalar(meta, "updated_at")),
         warnings=warnings,
     )
 
