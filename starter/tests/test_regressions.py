@@ -82,13 +82,43 @@ def test_cleaning_strips_only_the_currency_prefix_and_outer_whitespace():
     assert report.note_unparseable_amount == 2
 
 
-def test_summary_uses_distinct_orders_and_subtracts_refunds(tmp_path):
+def test_receipt_lines_compare_exact_amounts_before_rounding():
+    rows = [
+        _sale("A", "2026-06-01", "P01", 1, "1.003"),
+        _sale("A", "2026-06-01", "P01", 1, " ¥1.0030 "),
+        _sale("A", "2026-06-01", "P01", 1, "1.004"),
+        _sale("A", "2026-06-01", "P01", 2, "2.00"),
+    ]
+
+    kept, report = clean_rows(rows, {"S01"}, {"P01"})
+
+    assert report.removed["6_duplicate_row"] == 1
+    assert [(row[4], row[5]) for row in kept] == [(1, 100), (1, 100), (2, 200)]
+
+
+def test_sales_and_refunds_round_half_cents_per_line():
+    amounts = ["1.005", "1.005", "-1.005", "0.005", "-0.005", "0.004", "-0.004"]
+    rows = [_sale(str(index), "2026-06-01", "P01", 1, amount) for index, amount in enumerate(amounts)]
+
+    kept, report = clean_rows(rows, {"S01"}, {"P01"})
+
+    assert [row[5] for row in kept] == [101, 101, -101, 1, -1, 0, 0]
+    assert (report.kept_sales_rows, report.kept_refund_rows) == (3, 2)
+
+
+@pytest.fixture
+def metrics_db(tmp_path):
     db = tmp_path / "sales.db"
     with sqlite3.connect(db) as conn:
         conn.execute(
             "CREATE TABLE sales_clean (order_id TEXT, date TEXT, store_id TEXT, "
             "product_id TEXT, qty INTEGER, amount_cents INTEGER, payment TEXT, is_refund INTEGER)"
         )
+    return db
+
+
+def test_summary_uses_distinct_orders_and_subtracts_refunds(metrics_db):
+    with sqlite3.connect(metrics_db) as conn:
         conn.executemany(
             "INSERT INTO sales_clean VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             [
@@ -98,7 +128,7 @@ def test_summary_uses_distinct_orders_and_subtracts_refunds(tmp_path):
                 ("Z1", "2026-06-02", "S01", "P01", 1, 0, "cash", 0),
             ],
         )
-    tools = DataTools(db)
+    tools = DataTools(metrics_db)
 
     result = tools.query_metrics("2026-06-01", "2026-06-02")
     days = tools.daily_metrics("2026-06-01", "2026-06-03")["days"]
@@ -113,6 +143,34 @@ def test_summary_uses_distinct_orders_and_subtracts_refunds(tmp_path):
         {"date": "2026-06-02", "net_revenue": -3.0, "orders": 0, "aov": None},
         {"date": "2026-06-03", "net_revenue": 0.0, "orders": 0, "aov": None},
     ]
+
+
+def test_order_counts_use_known_ids_across_stores_and_keep_unidentified_sales(metrics_db):
+    day, next_day = "2026-06-01", "2026-06-02"
+    rows = [
+        _sale("001", day, "P01", 1, "2.10"),
+        dict(_sale("001", day, "P01", 1, "3.00"), store_id="S02"),
+        _sale("   ", day, "P01", 1, "4.20"),
+        _sale(None, next_day, "P01", 2, "5.00"),
+        _sale("", next_day, "P01", 1, "-1.00"),
+    ]
+    kept, _ = clean_rows(rows, {"S01", "S02"}, {"P01"})
+    with sqlite3.connect(metrics_db) as conn:
+        conn.executemany("INSERT INTO sales_clean VALUES (?, ?, ?, ?, ?, ?, ?, ?)", kept)
+    tools = DataTools(metrics_db)
+    combined = tools.query_metrics(day, day)
+    stores = [tools.query_metrics(day, day, store)["orders"] for store in ("S01", "S02")]
+    missing = tools.query_metrics(next_day, next_day)
+    days = tools.daily_metrics(day, next_day)["days"]
+    valid_rows = tools.valid_sales_rows()
+    tools.close()
+
+    assert (combined["net_revenue"], combined["orders"], combined["aov"]) == (9.3, 1, 9.3)
+    assert stores == [1, 1]
+    assert (missing["net_revenue"], missing["refund_amount"], missing["qty"]) == (4.0, 1.0, 1)
+    assert (missing["orders"], missing["aov"]) == (0, None)
+    assert [(entry["orders"], entry["aov"]) for entry in days] == [(1, 9.3), (0, None)]
+    assert valid_rows == 5
 
 
 def test_loads_markdown_txt_and_html_documents(tmp_path):
