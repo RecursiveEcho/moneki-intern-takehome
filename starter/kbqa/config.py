@@ -47,7 +47,9 @@ class Settings:
 
     @property
     def index_path(self) -> Path:
-        # 索引缓存跟着仓库走，clone 下来就能直接起服务，不用等建索引。
+        # 默认缓存跟着仓库走；自定义 VAR_DIR 演练时写入各自目录，避免互相污染。
+        if self.var_dir != (PROJECT_DIR / "var").resolve():
+            return self.var_dir / "index.json"
         return PROJECT_DIR / ".cache" / "index.json"
 
     @property

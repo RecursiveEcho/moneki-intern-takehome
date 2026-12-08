@@ -10,11 +10,13 @@ from typing import Optional
 from .entities import wants_historical
 from .index import BM25Index, load_index
 from .sanitize import sanitize
-from .tokenizer import content_tokens, tokenize
+from .tokenizer import STOP_CHARS, STOP_WORDS, content_tokens, tokenize
 
 ALIAS_WEIGHT = 0.6
 #: 单字（“月”“日”“店”）在二元组的世界里基本是噪声，降权但不丢弃。
 SINGLE_CHAR_WEIGHT = 0.3
+#: 纯虚词 n-gram（“怎么”“是多少”）不应在短 FAQ 片段上压过业务实词。
+STOP_TOKEN_WEIGHT = 0.15
 YEAR_PENALTY = 0.25
 FUTURE_PENALTY = 0.6
 STORE_HINT_BOOST = 1.15
@@ -180,7 +182,12 @@ class Retriever:
     def _weights(self, query: str) -> dict[str, float]:
         weights: dict[str, float] = {}
         for token in tokenize(query):
-            weight = SINGLE_CHAR_WEIGHT if len(token) == 1 else 1.0
+            if token in STOP_WORDS or all(char in STOP_CHARS for char in token):
+                weight = STOP_TOKEN_WEIGHT
+            elif len(token) == 1:
+                weight = SINGLE_CHAR_WEIGHT
+            else:
+                weight = 1.0
             weights[token] = weights.get(token, 0.0) + weight
         return weights
 
