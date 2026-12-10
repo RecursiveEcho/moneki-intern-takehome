@@ -678,3 +678,40 @@ def test_store_alias_reaches_notice_that_only_declares_store_code(monkeypatch, t
         assert "KB-990" in ranked, (query, ranked)
         if "KB-991" in ranked:
             assert ranked.index("KB-990") < ranked.index("KB-991"), (query, ranked)
+
+
+def test_frontmatter_only_store_notice_matches_alias_and_code(monkeypatch, tmp_path):
+    """通知正文与标题完全不出现门店编号时，仅靠文件头 `stores` 仍能被别名、标准名和编号命中。"""
+    import shutil
+
+    from kbqa import config, rebuild
+
+    kb_dir = tmp_path / "kb"
+    shutil.copytree(config.PROJECT_DIR.parent / "knowledge_base", kb_dir)
+    alias_doc = next(kb_dir.glob("handbook/KB-003_*.md"))
+    text = alias_doc.read_text(encoding="utf-8")
+    row = next(line for line in text.splitlines() if "| S04 |" in line)
+    alias_doc.write_text(text.replace(row, row.rstrip(" |") + "、三明治店 |"), encoding="utf-8")
+    notice = (
+        "---\ntitle: 周末延长营业通知\ntype: 通知\nstatus: 现行\n"
+        "effective_from: 2026-08-22\nstores: [{code}]\n---\n\n"
+        "# 周末延长营业通知\n\n自 2026-08-22 起，周五、周六营业至 22:00。\n"
+    )
+    _write_doc(kb_dir / "notices", "KB-992_周末延长营业通知.md", notice.format(code="S04"))
+    _write_doc(kb_dir / "notices", "KB-993_周末延长营业通知.md", notice.format(code="S02"))
+
+    monkeypatch.setenv("DATA_DIR", str(config.PROJECT_DIR.parent / "data"))
+    monkeypatch.setenv("KB_DIR", str(kb_dir))
+    monkeypatch.setenv("VAR_DIR", str(tmp_path / "var"))
+    assert rebuild.main() == 0
+    service = Service(config.load_settings())
+
+    for query in (
+        "三明治店周五开到几点",
+        "阿里嘎多周五开到几点",
+        "Arigato Sando周五开到几点",
+        "S04周五开到几点",
+    ):
+        ranked = [hit["doc_id"] for hit in service.retrieve(query, top_k=5)["results"]]
+        assert "KB-992" in ranked, (query, ranked)
+        assert "KB-993" not in ranked or ranked.index("KB-992") < ranked.index("KB-993"), (query, ranked)
