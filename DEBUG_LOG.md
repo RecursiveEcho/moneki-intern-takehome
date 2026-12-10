@@ -128,9 +128,17 @@
 - **重建写到了哪个目录。** 指定临时 `VAR_DIR` 后，重建仍覆盖仓库的 `starter/.cache/index.json`。`test_settings_isolates_index_path_for_custom_var_dir` 在 `201aba4` 未得到临时目录下的 `index.json`。该版 `starter/kbqa/config.py:49-51` 固定了缓存路径，`starter/kbqa/rebuild.py:22` 也允许复用已有缓存。`01459c9` 让自定义目录容纳本次重建的数据库与索引，并让显式重建重新生成索引。
 - **FAQ 为什么抢走首位。** 在 `201aba4` 提交的 `test_end_to_end_swap_data_and_rules_rebuild` 中，缓存问题修好后，问“现在外卖怎么退款”又把一条问“怎么开票”的短 FAQ 排在首位。随包知识库上，问“今年 618 活动价是多少”也会先返回 FAQ。`201aba4` 的 `starter/kbqa/retriever.py:180-185` 给“怎么”“是多少”和其他多字词相同的权重。`01459c9` 将这类虚词的权重从 1.0 降到 0.15，原用例随后命中退款政策。
 
+## 20. 门店新别名含商品词且通知仅声明门店编号时掉出前五
+
+- **现象与复现构造。** 第二轮评测反馈基础题 33/34、进阶题 8/8：在 `KB-003` 给 S04 增加别名“三明治店”，并新增一份 `stores: [S04]` 的通知（自 2026-08-22 起周五、周六营业至 22:00），重建后检索“三明治店周五开到几点”未能进入前五。为在不改动 `knowledge_base/` 的前提下复现，我将 `knowledge_base/` 完整复制到临时目录，在副本 `KB-003` 的 S04 行追加“三明治店”，新增正文写 `S04`、文件头声明 `stores: [S04]` 的通知 `KB-070`（并另建一份正文完全不写 `S04`、仅文件头写 `stores: [S04]` 的变体做补充验证），通过 `KB_DIR` 与 `VAR_DIR` 隔离重建后测试：旧版下“三明治店周五开到几点”返回 `['KB-003', 'KB-029', 'KB-040', 'KB-033', 'KB-042']`，新通知得分仅 `10.0` 排在第 27 位；改问“S04 周五开到几点”时排第 1。
+- **假设与验证。** 最初怀疑别名未加载或 `store_id` 没传进检索。实际打印中间结果后排除了这两点：`Catalog.find_store` 已准确识别出 `store_id=S04`，`aliases.mentions` 也认出了 `Arigato Sando`。进一步拆解词项命中发现两层问题：一方面“三明治店”切词产生“三明治”等子串，把写了“吞拿鱼三明治”的 `KB-003`（`48.48`）、`KB-029`（`44.40`）、`KB-040`（`41.32`）、`KB-042`（`35.96`）抬高；另一方面，就算只看“阿里嘎多周五开到几点”，`KB-070` 正文只有 `S04` 而没有 `Arigato Sando`，入库时没做门店编号到标准店名的归一，问中文别名时拿不到这一概念分。
+- **根因（行号对应 `6e3c943`）。** ① `starter/kbqa/index.py:65-75`（`_tokens_of`）：入库时只对正文命中的 `strict_mentions` 补充标准写法，未把文件头显式声明的 `stores` 列表和正文里的门店编号（如 `S04`）归一到标准店名与门店编号；② `starter/kbqa/retriever.py:182-216`（`_weights` 与 `_concept_scores`）：原句保留了已识别别名短语的内部子串（如“三明治店”里的“三明治”），别名扩写时又按普通 `tokenize` 拆成全部子串，且中文 4 字别名产生 10 个 n-gram，与英文 2 词标准名的总权重尺度不一致。
+- **修复与缓存。** `3c022f9` 在 `index.py` 将 `INDEX_VERSION` 升至 `bm25-7`，入库时同步归一文件头显式 `stores` 与正文门店编号；在 `retriever.py` 先剥离原句中已识别的完整别名再计算词面权重，并在 `_concept_scores` 中改用 `_variant_tokens`（中文按完整词/最长 4 字窗口、英文过滤通用词）按变体总权重均摊打分，同时把门店编号并入变体列表。`b5ef69d` 重建并刷新随包缓存 `starter/.cache/index.json`。
+- **回归测试。** 固定在 `6e3c943` 的 `test_store_alias_reaches_notice_that_only_declares_store_code`（含 `stores: [S02]` 对照通知）修复前报错：`AssertionError: ('三明治店周五开到几点', ['KB-003', 'KB-029', 'KB-040', 'KB-033', 'KB-042'])`；修复后连同新增的仅文件头声明门店测试 `test_frontmatter_only_store_notice_matches_alias_and_code`（`acfead2`）一起通过，共 52 项测试全绿。“三明治店 / 阿里嘎多 / Arigato Sando / S04 + 周五开到几点”四类问法均将新通知排进前五且压过 `S02` 对照通知，公开题保持 22/22。
+
 ## 修复后验证
 
-**公开评测。** 在干净副本的 `starter/` 下用 Python 3.12 依次运行 `make setup`、`make rebuild`、`make test` 和 `make run`，再从仓库根目录运行下列命令。报告写入指定目录的 `report.md` 和 `report.json`。`01459c9` 的复核记录中，健康检查返回 35 份文档、192 个片段和 18,168 行有效明细。[启动步骤](README.md#开始之前把服务和评测跑起来)
+**公开评测。** 在干净副本的 `starter/` 下用 Python 3.12 依次运行 `make setup`、`make rebuild`、`make test` 和 `make run`，再从仓库根目录运行下列命令。报告写入指定目录的 `report.md` 和 `report.json`。`01459c9` 的复核记录中，健康检查返回 35 份文档、192 个片段和 18,168 行有效明细。第二轮修复及缓存刷新后（`b5ef69d`），`make rebuild` 仍为 35 份文档、192 个片段、18,168 行有效明细，`make test` 为 52 项全部通过，公开评测 `starter/var/r2-fixed` 为 22.00 / 22.00（100.0%）。[启动步骤](README.md#开始之前把服务和评测跑起来)
 
 ```bash
 python3 eval/run_eval.py --base-url http://localhost:8000 --questions eval/public_questions.jsonl --out starter/var/fixed-eval
@@ -194,3 +202,4 @@ python3 eval/run_eval.py --base-url http://localhost:8000 --questions eval/publi
 - **补查遗漏的输入。** 最初的目录说明没有正文编号，零元明细也只验证了汇总和每日接口。Codex 在说明文件里加上编号、给已有的零元样本补查健康接口，又找出两个错误。第一次修历史政策后，它用两个并列日期复查，还发现区间解析会擅自选第一天。[文件名与正文编号](#11-正文编号覆盖文件名并让目录说明进入索引) · [零元明细计数](#12-零元明细被健康检查计为销售) · [日期用例](#13-按日期检索时选错退款政策)
 - **换库测试失败时，差点把检索真漏洞当成测试写错。** 批次 4 的 `test_end_to_end_swap_data_and_rules_rebuild` 在修好缓存隔离后仍失败：问“现在外卖怎么退款”，极短的开票 FAQ（`KB-904`）排在了新版退款政策（`KB-903`）前面。Antigravity 执行阶段起初以为是测试夹具 `KB-903` 漏写了“外卖”二字；复核阶段对照真实知识库发现“今年 618 活动价是多少”也被短 FAQ 里的“是多少”抢走首位，才定位到真根因是 `starter/kbqa/retriever.py:_weights` 把纯虚词多字片段按实词满分 `1.0` 计权。最终没有修改测试文本，而是把纯虚词 n-gram 降权到 `0.15`，测试原样通过，真实库排序也一并恢复。[虚词权重与换库复现](#19-换库重建覆盖默认缓存常见问句排错首条)
 - **HTML 分节切块的测试断言首次写偏。** 批次 2 编写 `test_loader_handles_utf8_bom_htm_yaml_stores_and_oa_titles` 时，Antigravity 最初断言 `source_text.startswith("## 怎么退卡？")`，实现修复后仍红。核对 `chunker.py` 切块逻辑与 `KB-061` 实际输出后确认，切块器会剥离 `##` 前缀并将小节名写入 `heading` 和 `source_text` 开头，随后改为同时校验 `heading` 与 `source_text`。[文档加载与切块修复](#17-文档格式和别名影响检索结果)
+- **第二轮按反馈复现与推进。** 收到第二轮未通过情形后，我让 Antigravity 制定收尾计划并在 `knowledge_base/` 的隔离副本里构造复现，区分了“正文带 `S04`”与“仅文件头写 `stores: [S04]`”两种变体，先推红测、再修入库与排序逻辑、最后补全对照测试并刷新缓存；同时在推送时发现本地分支 `cy` 跟踪 `origin/main` 而本地 `main` 仍停留在 `upstream/main`，改用 `HEAD:main` 确保远程分支真正更新。[第 20 项复现与修复](#20-门店新别名含商品词且通知仅声明门店编号时掉出前五)
