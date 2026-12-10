@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
@@ -13,11 +14,12 @@ from typing import Optional
 from .aliases import AliasTable, build_alias_table
 from .chunker import CHUNKER_VERSION, Chunk, chunk_documents
 from .loader import SUPPORTED_SUFFIXES, Document, load_knowledge_base
-from .tokenizer import TOKENIZER_VERSION, tokenize
+from .tokenizer import TOKENIZER_VERSION, normalise, tokenize
 
-INDEX_VERSION = "bm25-6"
+INDEX_VERSION = "bm25-7"
 K1 = 1.5
 B = 0.75
+_STORE_CODE_IN_TEXT = re.compile(r"\bs\d{2,}\b", re.I)
 
 
 def content_key(kb_dir: Path) -> str:
@@ -66,11 +68,30 @@ class BM25Index:
         """入库前做一次别名归一：英文邮件里的 Salmon 也带上“三文鱼poke”的词。
 
         两边都归一到数据库的写法，中文问句才有机会命中英文文档。
+        同时把文件头显式声明的 `stores` 及正文门店编号归一到门店编号与标准店名。
         """
         tokens = tokenize(chunk.text)
-        lowered = chunk.text.lower()
+        lowered = normalise(chunk.text)
+        added_canonicals: set[str] = set()
         for canonical in self.aliases.strict_mentions(chunk.text):
-            if canonical.lower() not in lowered:
+            added_canonicals.add(canonical)
+            if normalise(canonical) not in lowered:
+                tokens.extend(tokenize(canonical))
+
+        store_codes: set[str] = set()
+        meta = self.docs_meta.get(chunk.doc_id, {})
+        if meta.get("stores_explicit"):
+            for code in meta.get("stores") or []:
+                store_codes.add(str(code).upper())
+        for code in _STORE_CODE_IN_TEXT.findall(lowered):
+            store_codes.add(code.upper())
+
+        for code in sorted(store_codes):
+            if code.lower() not in lowered:
+                tokens.extend(tokenize(code))
+            canonical = self.aliases.by_store_code(code)
+            if canonical and canonical not in added_canonicals and normalise(canonical) not in lowered:
+                added_canonicals.add(canonical)
                 tokens.extend(tokenize(canonical))
         return tokens
 

@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
 from typing import Optional
 
+from .aliases import _GENERIC_ENGLISH_TOKENS
 from .entities import wants_historical
 from .index import BM25Index, load_index
 from .sanitize import sanitize
-from .tokenizer import STOP_CHARS, STOP_WORDS, content_tokens, tokenize
+from .tokenizer import STOP_CHARS, STOP_WORDS, TOKEN_RUN, content_tokens, normalise, tokenize
 
 ALIAS_WEIGHT = 0.6
 #: 单字（“月”“日”“店”）在二元组的世界里基本是噪声，降权但不丢弃。
@@ -49,6 +51,22 @@ ESTIMATE_DOC_PENALTY = 0.7
 #: 回答需要更多段落时另外按 doc_id 取。
 MAX_CHUNKS_PER_DOC = 1
 _DEPRECATED_STATUSES = frozenset({"已废止", "作废", "废止"})
+
+
+def _variant_tokens(variant: str) -> list[str]:
+    """提取别名的整词/非泄漏片段，避免中文别名子串（如“三明治店”里的“三明治”）串台。"""
+    tokens: list[str] = []
+    ascii_parts: list[str] = []
+    for part in TOKEN_RUN.findall(normalise(variant)):
+        if "\u4e00" <= part[0] <= "\u9fff":
+            width = min(4, len(part))
+            if width >= 2:
+                tokens.extend(part[index : index + width] for index in range(len(part) - width + 1))
+        elif len(part) >= 3:
+            ascii_parts.append(part)
+    non_generic = [part for part in ascii_parts if part not in _GENERIC_ENGLISH_TOKENS]
+    tokens.extend(non_generic or ascii_parts)
+    return tokens
 
 
 @dataclass
@@ -179,9 +197,32 @@ class Retriever:
 
     # -- 检索 -------------------------------------------------------------------
 
+    def _strip_known_aliases(self, query: str) -> str:
+        """去掉原句里已识别的别名短语，防止其子串污染词面打分（实体由概念打分负责）。"""
+        lowered = normalise(query)
+        aliases = sorted(
+            (alias for alias in self.index.aliases.canonical_of if len(alias) >= 2),
+            key=len,
+            reverse=True,
+        )
+        masked = lowered
+        matched_any = False
+        for alias in aliases:
+            if re.fullmatch(r"[a-z0-9 .\-]+", alias):
+                if len(alias.replace(" ", "")) < 3:
+                    continue
+                pattern = r"(?<![a-z0-9])%s(?![a-z0-9])" % re.escape(alias)
+                if re.search(pattern, masked):
+                    masked = re.sub(pattern, " ", masked)
+                    matched_any = True
+            elif alias in masked:
+                masked = masked.replace(alias, " ")
+                matched_any = True
+        return masked if matched_any else query
+
     def _weights(self, query: str) -> dict[str, float]:
         weights: dict[str, float] = {}
-        for token in tokenize(query):
+        for token in tokenize(self._strip_known_aliases(query)):
             if token in STOP_WORDS or all(char in STOP_CHARS for char in token):
                 weight = STOP_TOKEN_WEIGHT
             elif len(token) == 1:
@@ -200,13 +241,22 @@ class Retriever:
         """
         merged: dict[int, float] = {}
         expansions: list[str] = []
+        seen_canonicals: list[str] = []
         for canonical in self.index.aliases.mentions(query) + self._store_concepts(query):
-            variants = self.index.aliases.variants(canonical)
+            if canonical not in seen_canonicals:
+                seen_canonicals.append(canonical)
+        for canonical in seen_canonicals:
+            variants = list(self.index.aliases.variants(canonical))
+            code = self.index.aliases.store_code_of.get(canonical)
+            if code and code not in variants:
+                variants.append(code)
             best: dict[int, float] = {}
             for variant in variants:
-                weights = {token: ALIAS_WEIGHT for token in tokenize(variant)}
-                if not weights:
+                tokens = _variant_tokens(variant)
+                if not tokens:
                     continue
+                per_token = (ALIAS_WEIGHT * 2.0) / len(tokens)
+                weights = {token: per_token for token in tokens}
                 for position, score in self.index.score_terms(weights, allowed).items():
                     if score > best.get(position, 0.0):
                         best[position] = score
@@ -237,8 +287,6 @@ class Retriever:
         return self.index.score_terms(weights, allowed)
 
     def _store_concepts(self, query: str) -> list[str]:
-        import re
-
         found = []
         for code in re.findall(r"\bs\d{2,}\b", query.lower()):
             canonical = self.index.aliases.by_store_code(code)
